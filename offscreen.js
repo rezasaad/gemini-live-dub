@@ -1,0 +1,473 @@
+/*
+ * offscreen.js — the live audio engine.
+ *
+ * Runs in an offscreen document so it can keep a microphone stream and a
+ * WebSocket alive while the popup is closed. Responsibilities:
+ *
+ *   1. capture tab audio (or the microphone) and resample it to 16 kHz PCM16
+ *   2. stream it to the Gemini Live API over a WebSocket
+ *   3. play the model's audio answer back at 24 kHz
+ *   4. relay transcripts to the popup and to the page overlay
+ *
+ * Wire protocol (Gemini Live API, v1beta):
+ *   connect  wss://generativelanguage.googleapis.com/ws/
+ *            google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=KEY
+ *   setup    { "setup": { "model": "models/<id>", ... } }
+ *   audio    { "realtimeInput": { "mediaChunks": [ { "mimeType": "audio/pcm;rate=16000", "data": "<b64>" } ] } }
+ *   server   { "setupComplete": {...} } / { "serverContent": { "modelTurn": { "parts": [ { "inlineData": { "data": "<b64>" } } ] } } }
+ */
+
+const WS_BASE =
+  'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent';
+
+const INPUT_RATE = 16000; // Gemini expects 16 kHz mono PCM16 on the wire
+const OUTPUT_RATE = 24000; // Gemini returns 24 kHz mono PCM16
+const FRAME_SAMPLES = 1600; // 100 ms
+
+const engine = {
+  running: false,
+  mode: 'translate',
+  config: null,
+  ws: null,
+  wsReady: false,
+  setupDone: false,
+  retries: 0,
+  reconnectTimer: null,
+  stream: null,
+  captureCtx: null,
+  worklet: null,
+  playCtx: null,
+  gain: null,
+  sources: [],
+  playHead: 0,
+  level: 0,
+  curSource: '',
+  curTarget: '',
+  history: [],
+  lastError: '',
+};
+
+const reconnectDelays = [500, 1000, 2000, 4000, 8000, 16000, 30000];
+
+/* ---------------------------------------------------------------- utils */
+
+function broadcast(payload) {
+  try {
+    chrome.runtime.sendMessage(Object.assign({ target: 'popup', type: 'state' }, payload), () => void chrome.runtime.lastError);
+  } catch (_) {
+    /* no receiver is fine */
+  }
+}
+
+function setStatus(status, detail) {
+  engine.status = status;
+  if (detail !== undefined) engine.statusDetail = detail;
+  broadcast({ status: engine.status, statusDetail: engine.statusDetail || '', error: engine.lastError });
+}
+
+function base64FromBuffer(buffer) {
+  const bytes = new Uint8Array(buffer);
+  let binary = '';
+  const CHUNK = 0x8000;
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
+  }
+  return btoa(binary);
+}
+
+function bytesFromBase64(b64) {
+  const binary = atob(b64);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
+  return out;
+}
+
+/* ------------------------------------------------------------ websocket */
+
+function buildSetup() {
+  const cfg = engine.config || {};
+  const model = cfg.model || (engine.mode === 'translate' ? 'gemini-4-live-translate' : 'gemini-4-live');
+  const generationConfig = { responseModalities: ['AUDIO'] };
+
+  if (engine.mode === 'translate') {
+    generationConfig.translationConfig = {
+      targetLanguageCode: cfg.targetLang || 'en',
+      echoTargetLanguage: !!cfg.echoTargetLanguage,
+    };
+  }
+  if (cfg.voice && cfg.voice !== 'auto') {
+    generationConfig.speechConfig = {
+      voiceConfig: { prebuiltVoiceConfig: { voiceName: cfg.voice } },
+    };
+  }
+
+  const setup = {
+    model: model.startsWith('models/') ? model : 'models/' + model,
+    generationConfig: generationConfig,
+    inputAudioTranscription: {},
+    outputAudioTranscription: {},
+    realtimeInputConfig: { automaticActivityDetection: { disabled: false } },
+  };
+
+  if (engine.mode === 'assistant' && cfg.systemInstruction) {
+    setup.systemInstruction = { parts: [{ text: cfg.systemInstruction }] };
+  }
+  return { setup: setup };
+}
+
+function connect() {
+  const key = (engine.config && engine.config.apiKey) || '';
+  if (!key) {
+    fail('Missing Gemini API key.');
+    return;
+  }
+
+  setStatus('connecting');
+  engine.setupDone = false;
+  engine.wsReady = false;
+
+  let ws;
+  try {
+    ws = new WebSocket(`${WS_BASE}?key=${encodeURIComponent(key)}`);
+  } catch (err) {
+    fail('Could not open the Gemini connection: ' + err.message);
+    return;
+  }
+  engine.ws = ws;
+
+  ws.onopen = () => {
+    engine.wsReady = true;
+    ws.send(JSON.stringify(buildSetup()));
+  };
+
+  ws.onmessage = (event) => {
+    let msg;
+    try {
+      msg = JSON.parse(event.data);
+    } catch (_) {
+      return;
+    }
+    handleServerMessage(msg);
+  };
+
+  ws.onerror = () => {
+    /* onclose carries the details */
+  };
+
+  ws.onclose = (event) => {
+    engine.wsReady = false;
+    engine.setupDone = false;
+    if (!engine.running) return;
+    const reason = (event && event.reason) || '';
+    if (reason && reason.indexOf('KEY') === 0) {
+      fail('Gemini rejected the API key: ' + reason);
+      return;
+    }
+    scheduleReconnect(reason || 'connection closed');
+  };
+}
+
+function scheduleReconnect(reason) {
+  if (!engine.running) return;
+  const delay = reconnectDelays[Math.min(engine.retries, reconnectDelays.length - 1)];
+  engine.retries += 1;
+  setStatus('reconnecting', reason);
+  engine.reconnectTimer = setTimeout(() => {
+    if (engine.running) connect();
+  }, delay);
+}
+
+function fail(message) {
+  engine.lastError = message;
+  setStatus('error', message);
+}
+
+function handleServerMessage(msg) {
+  if (msg.setupComplete) {
+    engine.setupDone = true;
+    engine.retries = 0;
+    setStatus('live');
+    return;
+  }
+  if (msg.error) {
+    const detail = msg.error.message || JSON.stringify(msg.error);
+    fail('Gemini error: ' + detail);
+    stopSession();
+    return;
+  }
+  const sc = msg.serverContent;
+  if (!sc) return;
+
+  if (sc.interrupted) {
+    flushPlayback();
+  }
+
+  const parts = (sc.modelTurn && sc.modelTurn.parts) || [];
+  for (const part of parts) {
+    if (part && part.inlineData && part.inlineData.data) {
+      enqueuePlayback(part.inlineData.data);
+    }
+  }
+
+  if (sc.inputTranscription && sc.inputTranscription.text) {
+    engine.curSource += sc.inputTranscription.text;
+  }
+  if (sc.outputTranscription && sc.outputTranscription.text) {
+    engine.curTarget += sc.outputTranscription.text;
+  }
+  if (sc.turnComplete) {
+    if (engine.curSource || engine.curTarget) {
+      engine.history.push({ source: engine.curSource, target: engine.curTarget });
+      if (engine.history.length > 12) engine.history.shift();
+    }
+    engine.curSource = '';
+    engine.curTarget = '';
+  }
+
+  broadcast({
+    source: engine.curSource,
+    target: engine.curTarget,
+    history: engine.history,
+    level: engine.level,
+  });
+}
+
+/* --------------------------------------------------------------- capture */
+
+async function startCapture(streamId) {
+  if (engine.mode === 'assistant') {
+    engine.stream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+        channelCount: 1,
+      },
+    });
+  } else {
+    engine.stream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        mandatory: {
+          chromeMediaSource: 'tab',
+          chromeMediaSourceId: streamId,
+        },
+      },
+    });
+  }
+
+  const ctx = new AudioContext({ sampleRate: INPUT_RATE });
+  engine.captureCtx = ctx;
+  await ctx.audioWorklet.addModule(chrome.runtime.getURL('worklets/pcm-tap.js'));
+
+  const source = ctx.createMediaStreamSource(engine.stream);
+  const node = new AudioWorkletNode(ctx, 'pcm-tap', {
+    processorOptions: { outRate: INPUT_RATE, frameSize: FRAME_SAMPLES },
+  });
+  node.port.onmessage = (event) => {
+    const data = event.data;
+    if (!data || !data.pcm) return;
+    engine.level = data.rms || 0;
+    if (!engine.wsReady || !engine.setupDone) return;
+    sendAudio(data.pcm);
+  };
+
+  // Keep the worklet in the rendering graph without making the capture audible.
+  const silent = ctx.createGain();
+  silent.gain.value = 0;
+  source.connect(node);
+  node.connect(silent);
+  silent.connect(ctx.destination);
+
+  engine.worklet = node;
+  if (ctx.state === 'suspended') await ctx.resume();
+}
+
+function sendAudio(arrayBuffer) {
+  if (!engine.ws || engine.ws.readyState !== WebSocket.OPEN) return;
+  const message = {
+    realtimeInput: {
+      mediaChunks: [
+        {
+          mimeType: `audio/pcm;rate=${INPUT_RATE}`,
+          data: base64FromBuffer(arrayBuffer),
+        },
+      ],
+    },
+  };
+  try {
+    engine.ws.send(JSON.stringify(message));
+  } catch (_) {
+    /* transient send failure; the socket will close and we reconnect */
+  }
+}
+
+/* -------------------------------------------------------------- playback */
+
+function ensurePlayback() {
+  if (engine.playCtx) return;
+  const ctx = new AudioContext({ sampleRate: OUTPUT_RATE });
+  const gain = ctx.createGain();
+  gain.gain.value = engine.config && typeof engine.config.volume === 'number' ? engine.config.volume : 0.9;
+  gain.connect(ctx.destination);
+  engine.playCtx = ctx;
+  engine.gain = gain;
+  engine.playHead = ctx.currentTime;
+}
+
+function enqueuePlayback(base64) {
+  try {
+    ensurePlayback();
+    const ctx = engine.playCtx;
+    if (ctx.state === 'suspended') ctx.resume();
+    const bytes = bytesFromBase64(base64);
+    const samples = Math.floor(bytes.length / 2);
+    if (!samples) return;
+    const buffer = ctx.createBuffer(1, samples, OUTPUT_RATE);
+    const channel = buffer.getChannelData(0);
+    for (let i = 0; i < samples; i++) {
+      channel[i] = (bytes[2 * i] | (bytes[2 * i + 1] << 8)) / 32768;
+    }
+    const node = ctx.createBufferSource();
+    node.buffer = buffer;
+    node.connect(engine.gain);
+    const now = ctx.currentTime;
+    if (engine.playHead < now + 0.04) engine.playHead = now + 0.04;
+    node.start(engine.playHead);
+    engine.playHead += buffer.duration + 0.01;
+    engine.sources.push(node);
+    node.onended = () => {
+      const idx = engine.sources.indexOf(node);
+      if (idx >= 0) engine.sources.splice(idx, 1);
+    };
+  } catch (err) {
+    engine.lastError = 'Playback error: ' + err.message;
+  }
+}
+
+function flushPlayback() {
+  if (!engine.playCtx) return;
+  for (const node of engine.sources) {
+    try {
+      node.stop();
+    } catch (_) {
+      /* already stopped */
+    }
+  }
+  engine.sources = [];
+  engine.playHead = engine.playCtx.currentTime;
+}
+
+/* --------------------------------------------------------------- session */
+
+async function startSession(request) {
+  const cfg = request.config || {};
+  engine.mode = cfg.mode === 'assistant' ? 'assistant' : 'translate';
+  engine.config = cfg;
+  engine.running = true;
+  engine.retries = 0;
+  engine.curSource = '';
+  engine.curTarget = '';
+  engine.history = [];
+  engine.lastError = '';
+
+  setStatus('starting');
+
+  try {
+    ensurePlayback();
+    connect();
+    await startCapture(request.streamId);
+  } catch (err) {
+    fail(err && err.message ? err.message : String(err));
+    stopSession();
+  }
+}
+
+function stopSession() {
+  engine.running = false;
+  if (engine.reconnectTimer) {
+    clearTimeout(engine.reconnectTimer);
+    engine.reconnectTimer = null;
+  }
+  if (engine.ws) {
+    try {
+      engine.ws.close();
+    } catch (_) {
+      /* ignore */
+    }
+    engine.ws = null;
+  }
+  engine.wsReady = false;
+  engine.setupDone = false;
+
+  if (engine.worklet) {
+    try {
+      engine.worklet.port.onmessage = null;
+      engine.worklet.disconnect();
+    } catch (_) {
+      /* ignore */
+    }
+    engine.worklet = null;
+  }
+  if (engine.stream) {
+    engine.stream.getTracks().forEach((track) => track.stop());
+    engine.stream = null;
+  }
+  if (engine.captureCtx) {
+    engine.captureCtx.close().catch(() => {});
+    engine.captureCtx = null;
+  }
+  flushPlayback();
+  if (engine.playCtx) {
+    engine.playCtx.close().catch(() => {});
+    engine.playCtx = null;
+    engine.gain = null;
+  }
+  engine.level = 0;
+}
+
+function sendText(text) {
+  if (!engine.ws || engine.ws.readyState !== WebSocket.OPEN) return;
+  const message = {
+    clientContent: {
+      turns: [{ role: 'user', parts: [{ text: text }] }],
+      turnComplete: true,
+    },
+  };
+  try {
+    engine.ws.send(JSON.stringify(message));
+  } catch (_) {
+    /* ignore */
+  }
+}
+
+/* -------------------------------------------------------------- messages */
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (!message || message.target !== 'offscreen') return undefined;
+
+  if (message.type === 'start') {
+    startSession(message).then(() => sendResponse({ ok: true }));
+    return true;
+  }
+  if (message.type === 'stop') {
+    stopSession();
+    setStatus('idle');
+    sendResponse({ ok: true });
+    return true;
+  }
+  if (message.type === 'ask') {
+    sendText(message.text);
+    sendResponse({ ok: true });
+    return true;
+  }
+  if (message.type === 'volume') {
+    if (engine.gain) engine.gain.gain.value = message.value;
+    sendResponse({ ok: true });
+    return true;
+  }
+  if (message.type === 'ping') {
+    sendResponse({ ok: true, running: engine.running, status: engine.status });
+    return true;
+  }
+  return undefined;
+});

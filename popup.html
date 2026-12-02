@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Gemini Live Dub</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header class="head">
+      <span class="logo" aria-hidden="true"></span>
+      <h1>Gemini Live Dub</h1>
+      <button id="toggleSettings" class="icon" type="button" title="Advanced settings" aria-label="Advanced settings">
+        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+          <path
+            fill="currentColor"
+            d="M12 15.5A3.5 3.5 0 1 1 15.5 12 3.5 3.5 0 0 1 12 15.5Zm7.43-2.53a7.6 7.6 0 0 0 0-1.94l2.05-1.58a.5.5 0 0 0 .12-.64l-1.94-3.36a.5.5 0 0 0-.61-.22l-2.42.97a7.4 7.4 0 0 0-1.67-.97l-.36-2.57a.5.5 0 0 0-.5-.42h-3.88a.5.5 0 0 0-.5.42l-.36 2.57a7.5 7.5 0 0 0-1.67.97l-2.42-.97a.5.5 0 0 0-.61.22L2.4 8.81a.5.5 0 0 0 .12.64L4.57 11a7.7 7.7 0 0 0 0 1.94l-2.05 1.6a.5.5 0 0 0-.12.64l1.94 3.36a.5.5 0 0 0 .61.22l2.42-.97a7.5 7.5 0 0 0 1.67.97l.36 2.57a.5.5 0 0 0 .5.42h3.88a.5.5 0 0 0 .5-.42l.36-2.57a7.5 7.5 0 0 0 1.67-.97l2.42.97a.5.5 0 0 0 .61-.22l1.94-3.36a.5.5 0 0 0-.12-.64Z"
+          />
+        </svg>
+      </button>
+    </header>
+
+    <main>
+      <section class="field">
+        <label for="apiKey">Gemini API key</label>
+        <div class="row">
+          <input id="apiKey" type="password" placeholder="AIza…" autocomplete="off" spellcheck="false" />
+          <button id="toggleKey" class="ghost" type="button">Show</button>
+        </div>
+        <p class="hint">Kept on this device only and sent straight to Google.</p>
+      </section>
+
+      <section class="field">
+        <span class="label">Mode</span>
+        <div class="segmented" role="radiogroup" aria-label="Mode">
+          <button class="seg is-active" type="button" data-mode="translate" role="radio" aria-checked="true">
+            Translate
+          </button>
+          <button class="seg" type="button" data-mode="assistant" role="radio" aria-checked="false">
+            Assistant
+          </button>
+        </div>
+      </section>
+
+      <section class="field" id="translateOptions">
+        <label for="targetLang">Target language</label>
+        <select id="targetLang"></select>
+      </section>
+
+      <section class="field" id="assistantOptions" hidden>
+        <label for="systemInstruction">Assistant instructions</label>
+        <textarea id="systemInstruction" rows="2" placeholder="You are a concise, helpful voice assistant."></textarea>
+        <p class="hint">Speak to the microphone; the assistant answers out loud.</p>
+      </section>
+
+      <section class="field">
+        <label for="voice">Voice</label>
+        <select id="voice"></select>
+      </section>
+
+      <section id="settings" hidden>
+        <div class="field">
+          <label for="model">Model</label>
+          <input id="model" type="text" spellcheck="false" />
+        </div>
+        <div class="field">
+          <label for="originalVolume">Original audio <span id="originalVolumeValue" class="value">100%</span></label>
+          <input id="originalVolume" type="range" min="0" max="100" step="5" />
+        </div>
+        <div class="field">
+          <label for="dubVolume">Dubbed audio <span id="dubVolumeValue" class="value">90%</span></label>
+          <input id="dubVolume" type="range" min="0" max="100" step="5" />
+        </div>
+        <div class="field row-check">
+          <label class="check"><input id="showOverlay" type="checkbox" /> <span>Subtitles on the page</span></label>
+          <label class="check"><input id="echoTarget" type="checkbox" /> <span>Echo target language</span></label>
+        </div>
+      </section>
+
+      <button id="toggleSession" class="primary" type="button">Start dubbing</button>
+
+      <div class="status">
+        <span id="statusDot" class="dot"></span>
+        <span id="statusText">Idle</span>
+      </div>
+
+      <button id="askTab" class="ghost wide" type="button" hidden>Ask about this tab</button>
+
+      <section class="transcript">
+        <div class="block">
+          <span class="tag">Source</span>
+          <p id="sourceText" class="line muted"></p>
+        </div>
+        <div class="block">
+          <span class="tag">Translation</span>
+          <p id="targetText" class="line"></p>
+        </div>
+      </section>
+    </main>
+
+    <script src="popup.js"></script>
+  </body>
+</html>
