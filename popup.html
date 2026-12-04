@@ -64,7 +64,7 @@
           <input id="model" type="text" spellcheck="false" />
         </div>
         <div class="field">
-          <label for="originalVolume">Original audio <span id="originalVolumeValue" class="value">100%</span></label>
+          <label for="originalVolume">Original audio <span id="originalVolumeValue" class="value">25%</span></label>
           <input id="originalVolume" type="range" min="0" max="100" step="5" />
         </div>
         <div class="field">
@@ -81,7 +81,8 @@
 
       <div class="status">
         <span id="statusDot" class="dot"></span>
-        <span id="statusText">Idle</span>
+        <span id="statusText" class="status-text">Idle</span>
+        <span class="meter" title="Input audio level" aria-hidden="true"><span id="levelBar" class="meter-fill"></span></span>
       </div>
 
       <button id="askTab" class="ghost wide" type="button" hidden>Ask about this tab</button>
@@ -89,11 +90,11 @@
       <section class="transcript">
         <div class="block">
           <span class="tag">Source</span>
-          <p id="sourceText" class="line muted"></p>
+          <p id="sourceText" class="line muted" dir="auto"></p>
         </div>
         <div class="block">
           <span class="tag">Translation</span>
-          <p id="targetText" class="line"></p>
+          <p id="targetText" class="line" dir="auto"></p>
         </div>
       </section>
     </main>

@@ -244,11 +244,38 @@ input[type='range'] {
   color: var(--muted);
 }
 
+.status-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.meter {
+  width: 48px;
+  height: 5px;
+  border-radius: 99px;
+  background: var(--border);
+  overflow: hidden;
+  flex: 0 0 auto;
+}
+
+.meter-fill {
+  display: block;
+  width: 0%;
+  height: 100%;
+  background: var(--ok);
+  border-radius: 99px;
+  transition: width 90ms linear;
+}
+
 .dot {
   width: 7px;
   height: 7px;
   border-radius: 50%;
   background: #c4c8ce;
+  flex: 0 0 auto;
 }
 
 .dot.live {
@@ -298,6 +325,7 @@ input[type='range'] {
   font-size: 12.5px;
   line-height: 1.5;
   word-break: break-word;
+  unicode-bidi: plaintext;
 }
 
 .muted {

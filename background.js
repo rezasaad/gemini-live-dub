@@ -1,17 +1,33 @@
 /*
  * background.js — service worker that owns the session lifecycle.
  *
- * The popup never talks to the offscreen engine directly: it asks the worker,
- * the worker grabs a tab capture stream id (which requires the extension to
- * have been invoked on that tab), spins up the offscreen document and hands
- * everything over.
+ * State is persisted in chrome.storage.session so MV3 service worker restarts
+ * never lose the active tab ID or overlay settings.
  */
 
 const OFFSCREEN_URL = 'offscreen.html';
 const SESSION_STATE_KEY = 'sessionState';
 
-let activeTabId = null;
-let originalVolume = null;
+let stateQueue = Promise.resolve();
+let overlayTimer = null;
+let pendingOverlay = null;
+
+function setSessionState(patch) {
+  stateQueue = stateQueue
+    .then(async () => {
+      const stored = await chrome.storage.session.get(SESSION_STATE_KEY);
+      const next = Object.assign({}, stored[SESSION_STATE_KEY] || {}, patch);
+      await chrome.storage.session.set({ [SESSION_STATE_KEY]: next });
+      return next;
+    })
+    .catch(() => ({}));
+  return stateQueue;
+}
+
+async function getSessionState() {
+  const stored = await chrome.storage.session.get(SESSION_STATE_KEY);
+  return stored[SESSION_STATE_KEY] || { running: false, status: 'idle' };
+}
 
 async function ensureOffscreen() {
   if (await chrome.offscreen.hasDocument()) return;
@@ -35,20 +51,14 @@ async function closeOffscreen() {
   }
 }
 
-// Serialised read-modify-write so a stop/start pair cannot land out of order.
-let stateQueue = Promise.resolve();
-
-function setSessionState(patch) {
-  stateQueue = stateQueue
-    .then(async () => {
-      const stored = await chrome.storage.session.get(SESSION_STATE_KEY);
-      const next = Object.assign({}, stored[SESSION_STATE_KEY] || {}, patch);
-      await chrome.storage.session.set({ [SESSION_STATE_KEY]: next });
-    })
-    .catch(() => {});
-}
-
-async function injectContentScript(tabId) {
+async function ensureContentScript(tabId) {
+  if (!tabId) return false;
+  try {
+    const res = await chrome.tabs.sendMessage(tabId, { target: 'content', type: 'ping' });
+    if (res && res.ok) return true;
+  } catch (_) {
+    /* not injected yet */
+  }
   try {
     await chrome.scripting.executeScript({
       target: { tabId: tabId },
@@ -65,8 +75,26 @@ async function sendToTab(tabId, payload) {
   try {
     await chrome.tabs.sendMessage(tabId, payload);
   } catch (_) {
-    /* the tab may not have the content script (chrome:// pages, web store) */
+    /* tab may be closed or a restricted chrome:// / web store page */
   }
+}
+
+function scheduleOverlayPush(tabId, source, target) {
+  pendingOverlay = { tabId, source, target };
+  if (overlayTimer) return;
+  overlayTimer = setTimeout(() => {
+    overlayTimer = null;
+    if (!pendingOverlay) return;
+    const item = pendingOverlay;
+    pendingOverlay = null;
+    sendToTab(item.tabId, {
+      target: 'content',
+      type: 'overlay',
+      visible: true,
+      source: item.source,
+      target: item.target,
+    });
+  }, 100);
 }
 
 async function handleStart(config) {
@@ -77,8 +105,6 @@ async function handleStart(config) {
     return { ok: false, error: 'No active tab to dub.' };
   }
 
-  await ensureOffscreen();
-
   let streamId = null;
   if (config.mode !== 'assistant') {
     try {
@@ -88,54 +114,83 @@ async function handleStart(config) {
     }
   }
 
-  activeTabId = tab.id;
+  await ensureOffscreen();
+  await ensureContentScript(tab.id);
 
-  const injected = await injectContentScript(tab.id);
-  if (injected && typeof config.originalVolume === 'number') {
-    originalVolume = config.originalVolume;
-    await sendToTab(tab.id, { target: 'content', type: 'volume', value: config.originalVolume });
-  }
-
-  const response = await chrome.runtime.sendMessage({
-    target: 'offscreen',
-    type: 'start',
-    config: config,
-    streamId: streamId,
-  });
-
-  setSessionState({
+  await setSessionState({
     running: true,
     mode: config.mode,
     tabId: tab.id,
     targetLang: config.targetLang,
+    showOverlay: config.showOverlay !== false,
     status: 'starting',
+    statusDetail: '',
+    error: '',
+    source: '',
+    target: '',
+    history: [],
   });
 
-  return response && response.ok ? { ok: true } : { ok: false, error: 'The audio engine did not start.' };
+  let response;
+  try {
+    response = await chrome.runtime.sendMessage({
+      target: 'offscreen',
+      type: 'start',
+      config: config,
+      streamId: streamId,
+    });
+  } catch (err) {
+    await stopSession();
+    return { ok: false, error: 'Could not reach the audio engine: ' + err.message };
+  }
+
+  if (!response || !response.ok) {
+    const errMsg = (response && response.error) || 'The audio engine did not start.';
+    await stopSession();
+    return { ok: false, error: errMsg };
+  }
+
+  return { ok: true };
 }
 
 async function stopSession() {
+  if (overlayTimer) {
+    clearTimeout(overlayTimer);
+    overlayTimer = null;
+  }
+  pendingOverlay = null;
+
+  const session = await getSessionState();
+
   try {
     await chrome.runtime.sendMessage({ target: 'offscreen', type: 'stop' });
   } catch (_) {
     /* engine was not running */
   }
-  if (activeTabId !== null) {
-    await sendToTab(activeTabId, { target: 'content', type: 'volume', value: 1 });
-    await sendToTab(activeTabId, { target: 'content', type: 'overlay', visible: false });
+
+  if (typeof session.tabId === 'number') {
+    await sendToTab(session.tabId, { target: 'content', type: 'overlay', visible: false });
   }
-  activeTabId = null;
-  originalVolume = null;
+
   await closeOffscreen();
-  setSessionState({ running: false, status: 'idle', source: '', target: '', history: [] });
+  await setSessionState({
+    running: false,
+    tabId: null,
+    status: 'idle',
+    statusDetail: '',
+    source: '',
+    target: '',
+    history: [],
+  });
 }
 
 async function handleAskAboutTab() {
-  const state = await chrome.storage.session.get(SESSION_STATE_KEY);
-  const session = state[SESSION_STATE_KEY] || {};
-  if (!session.running || !session.tabId) {
+  const session = await getSessionState();
+  if (!session.running || typeof session.tabId !== 'number') {
     return { ok: false, error: 'Start the assistant first.' };
   }
+
+  await ensureContentScript(session.tabId);
 
   let pageText = '';
   let pageTitle = '';
@@ -152,18 +207,47 @@ async function handleAskAboutTab() {
     pageTitle ? `Page title: ${pageTitle}` : '',
     pageText ? `Page content:\n${pageText.slice(0, 6000)}` : 'No page text could be read from this tab.',
     'Answer the user out loud, briefly and concretely, based on this page.',
-  ].filter(Boolean).join('\n');
+  ]
+    .filter(Boolean)
+    .join('\n');
 
   await chrome.runtime.sendMessage({ target: 'offscreen', type: 'ask', text: question });
   return { ok: true };
 }
 
+chrome.tabs.onRemoved.addListener(async (closedTabId) => {
+  const session = await getSessionState();
+  if (session.running && session.tabId === closedTabId) {
+    await stopSession();
+  }
+});
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || !message.target) return undefined;
 
   if (message.target === 'popup') {
-    // Mirror engine state into session storage so a reopened popup is in sync.
-    setSessionState(message);
+    // Mirror engine state into session storage and keep the page overlay updated even when popup is closed.
+    const patch = {};
+    if (typeof message.running === 'boolean') patch.running = message.running;
+    if (typeof message.status === 'string') patch.status = message.status;
+    if (typeof message.statusDetail === 'string') patch.statusDetail = message.statusDetail;
+    if (typeof message.error === 'string') patch.error = message.error;
+    if (typeof message.source === 'string') patch.source = message.source;
+    if (typeof message.target === 'string') patch.target = message.target;
+    if (Array.isArray(message.history)) patch.history = message.history;
+
+    setSessionState(patch).then((next) => {
+      if (
+        next.running &&
+        next.showOverlay !== false &&
+        typeof next.tabId === 'number' &&
+        (typeof message.source === 'string' || typeof message.target === 'string')
+      ) {
+        const src = next.source || (next.history && next.history.length ? next.history[next.history.length - 1].source : '');
+        const tgt = next.target || (next.history && next.history.length ? next.history[next.history.length - 1].target : '');
+        if (src || tgt) scheduleOverlayPush(next.tabId, src, tgt);
+      }
+    });
     return undefined;
   }
 
@@ -177,9 +261,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return true;
     }
     if (message.type === 'state') {
-      chrome.storage.session.get(SESSION_STATE_KEY).then((stored) => {
-        sendResponse(stored[SESSION_STATE_KEY] || { running: false, status: 'idle' });
-      });
+      getSessionState().then(sendResponse);
       return true;
     }
     if (message.type === 'ask-tab') {
@@ -187,17 +269,26 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return true;
     }
     if (message.type === 'volume') {
-      chrome.runtime
-        .sendMessage({ target: 'offscreen', type: 'volume', value: message.value })
-        .catch(() => {});
+      chrome.runtime.sendMessage({ target: 'offscreen', type: 'volume', value: message.value }).catch(() => {});
+      sendResponse({ ok: true });
+      return true;
+    }
+    if (message.type === 'original-volume') {
+      chrome.runtime.sendMessage({ target: 'offscreen', type: 'original-volume', value: message.value }).catch(() => {});
+      sendResponse({ ok: true });
+      return true;
+    }
+    if (message.type === 'overlay-toggle') {
+      const visible = !!message.visible;
+      setSessionState({ showOverlay: visible }).then((next) => {
+        if (!visible && typeof next.tabId === 'number') {
+          sendToTab(next.tabId, { target: 'content', type: 'overlay', visible: false });
+        }
+      });
       sendResponse({ ok: true });
       return true;
     }
   }
 
   return undefined;
-});
-
-chrome.runtime.onInstalled.addListener(() => {
-  chrome.storage.local.get(['apiKey']).then(() => {});
 });

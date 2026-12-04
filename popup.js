@@ -1,9 +1,8 @@
 /*
  * popup.js — the extension UI.
  *
- * Keeps every setting in chrome.storage.local (the API key never leaves the
- * browser), drives the service worker, and renders the live transcript that
- * the offscreen engine streams back.
+ * Keeps settings in chrome.storage.local, requests microphone permission from
+ * a visible context when needed, and syncs live state from background.js.
  */
 
 const LANGUAGES = [
@@ -100,8 +99,9 @@ const DEFAULTS = {
   mode: 'translate',
   targetLang: 'fa',
   voice: 'auto',
-  model: '',
-  originalVolume: 100,
+  translateModel: '',
+  assistantModel: '',
+  originalVolume: 25,
   volume: 90,
   showOverlay: true,
   echoTargetLanguage: false,
@@ -128,6 +128,7 @@ const ui = {
   toggleSession: el('toggleSession'),
   statusDot: el('statusDot'),
   statusText: el('statusText'),
+  levelBar: el('levelBar'),
   sourceText: el('sourceText'),
   targetText: el('targetText'),
   askTab: el('askTab'),
@@ -137,8 +138,6 @@ const ui = {
 
 let settings = Object.assign({}, DEFAULTS);
 let running = false;
-let tabId = null;
-let modelTouched = false;
 
 /* ---------------------------------------------------------------- setup */
 
@@ -155,12 +154,23 @@ function saveSettings() {
   chrome.storage.local.set(settings).catch(() => {});
 }
 
+function defaultModel(mode) {
+  return mode === 'assistant' ? 'gemini-4-live' : 'gemini-4-live-translate';
+}
+
+function activeModelValue() {
+  const custom = settings.mode === 'assistant' ? settings.assistantModel : settings.translateModel;
+  return custom || defaultModel(settings.mode);
+}
+
 function readSettings() {
   settings.apiKey = ui.apiKey.value.trim();
   settings.targetLang = ui.targetLang.value;
   settings.voice = ui.voice.value;
   settings.systemInstruction = ui.systemInstruction.value;
-  settings.model = ui.model.value.trim();
+  const typedModel = ui.model.value.trim();
+  const modelKey = settings.mode === 'assistant' ? 'assistantModel' : 'translateModel';
+  settings[modelKey] = typedModel === defaultModel(settings.mode) ? '' : typedModel;
   settings.originalVolume = Number(ui.originalVolume.value);
   settings.volume = Number(ui.dubVolume.value);
   settings.showOverlay = ui.showOverlay.checked;
@@ -178,26 +188,20 @@ function applySettings() {
   ui.dubVolumeValue.textContent = settings.volume + '%';
   ui.showOverlay.checked = settings.showOverlay !== false;
   ui.echoTarget.checked = !!settings.echoTargetLanguage;
-  modelTouched = !!settings.model;
-  ui.model.value = settings.model || defaultModel(settings.mode);
   setMode(settings.mode, false);
 }
 
-function defaultModel(mode) {
-  return mode === 'assistant' ? 'gemini-4-live' : 'gemini-4-live-translate';
-}
-
 function setMode(mode, persist) {
-  settings.mode = mode;
+  settings.mode = mode === 'assistant' ? 'assistant' : 'translate';
   document.querySelectorAll('.seg').forEach((button) => {
-    const active = button.dataset.mode === mode;
+    const active = button.dataset.mode === settings.mode;
     button.classList.toggle('is-active', active);
     button.setAttribute('aria-checked', active ? 'true' : 'false');
   });
-  ui.translateOptions.hidden = mode !== 'translate';
-  ui.assistantOptions.hidden = mode !== 'assistant';
-  ui.askTab.hidden = mode !== 'assistant' || !running;
-  if (!modelTouched) ui.model.value = defaultModel(mode);
+  ui.translateOptions.hidden = settings.mode !== 'translate';
+  ui.assistantOptions.hidden = settings.mode !== 'assistant';
+  ui.askTab.hidden = settings.mode !== 'assistant' || !running;
+  ui.model.value = activeModelValue();
   if (persist) saveSettings();
 }
 
@@ -214,36 +218,30 @@ const STATUS_LABELS = {
 
 function renderStatus(status, detail, error) {
   const key = status || 'idle';
-  ui.statusText.textContent = error ? error : STATUS_LABELS[key] || key;
-  if (detail && !error && key !== 'live') ui.statusText.textContent = detail;
+  const text = error ? error : detail && key !== 'live' ? detail : STATUS_LABELS[key] || key;
+  ui.statusText.textContent = text;
+  ui.statusText.title = text;
   ui.statusDot.className = 'dot';
   if (key === 'live') ui.statusDot.classList.add('live');
   else if (key === 'error') ui.statusDot.classList.add('error');
   else if (key !== 'idle') ui.statusDot.classList.add('busy');
 }
 
-function renderTranscript(source, target, history) {
-  ui.sourceText.textContent = source || '';
-  ui.targetText.textContent = target || '';
-  if (history && history.length) {
-    const last = history[history.length - 1];
-    if (!ui.sourceText.textContent && last.source) ui.sourceText.textContent = last.source;
-    if (!ui.targetText.textContent && last.target) ui.targetText.textContent = last.target;
-  }
-  pushOverlay(source, target);
+function renderLevel(rms) {
+  const pct = Math.min(100, Math.round(Math.sqrt(Math.max(0, rms || 0)) * 220));
+  ui.levelBar.style.width = pct + '%';
 }
 
-let overlayPending = false;
-function pushOverlay(source, target) {
-  if (!settings.showOverlay || tabId === null || !running) return;
-  if (overlayPending) return;
-  overlayPending = true;
-  setTimeout(() => {
-    overlayPending = false;
-    chrome.tabs
-      .sendMessage(tabId, { target: 'content', type: 'overlay', visible: true, source: source, target: target })
-      .catch(() => {});
-  }, 120);
+function renderTranscript(source, target, history) {
+  let src = source || '';
+  let tgt = target || '';
+  if (!src && !tgt && history && history.length) {
+    const last = history[history.length - 1];
+    src = last.source || '';
+    tgt = last.target || '';
+  }
+  ui.sourceText.textContent = src;
+  ui.targetText.textContent = tgt;
 }
 
 function renderRunning(value) {
@@ -251,9 +249,22 @@ function renderRunning(value) {
   ui.toggleSession.textContent = value ? 'Stop' : settings.mode === 'assistant' ? 'Start assistant' : 'Start dubbing';
   ui.toggleSession.classList.toggle('stop', value);
   ui.askTab.hidden = settings.mode !== 'assistant' || !value;
+  if (!value) renderLevel(0);
 }
 
 /* -------------------------------------------------------------- actions */
+
+async function ensureMicPermission() {
+  try {
+    const status = await navigator.permissions.query({ name: 'microphone' });
+    if (status.state === 'granted') return true;
+  } catch (_) {
+    /* permissions API may not support microphone query in all contexts */
+  }
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  stream.getTracks().forEach((t) => t.stop());
+  return true;
+}
 
 async function start() {
   readSettings();
@@ -268,17 +279,24 @@ async function start() {
   }
   saveSettings();
 
-  const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
-  tabId = tabs && tabs.length ? tabs[0].id : null;
+  if (settings.mode === 'assistant') {
+    try {
+      await ensureMicPermission();
+    } catch (err) {
+      renderStatus('error', '', 'Microphone access is required for Assistant mode.');
+      return;
+    }
+  }
 
   const config = {
     apiKey: settings.apiKey,
     mode: settings.mode,
     targetLang: settings.targetLang,
     voice: settings.voice,
-    model: ui.model.value.trim(),
+    model: activeModelValue(),
     originalVolume: settings.originalVolume / 100,
     volume: settings.volume / 100,
+    showOverlay: settings.showOverlay,
     echoTargetLanguage: settings.echoTargetLanguage,
     systemInstruction: settings.systemInstruction,
   };
@@ -308,17 +326,18 @@ async function stop() {
 
 /* ------------------------------------------------------------- messages */
 
-chrome.runtime.onMessage.addListener((message, sender) => {
+chrome.runtime.onMessage.addListener((message) => {
   if (!message || message.target !== 'popup') return;
   if (message.type !== 'state') return;
 
+  if (typeof message.running === 'boolean') renderRunning(message.running);
   if (typeof message.status === 'string') {
     renderStatus(message.status, message.statusDetail, message.error);
   }
+  if (typeof message.level === 'number') renderLevel(message.level);
   if (typeof message.source === 'string' || typeof message.target === 'string') {
     renderTranscript(message.source || '', message.target || '', message.history);
   }
-  if (typeof message.running === 'boolean') renderRunning(message.running);
 });
 
 /* ---------------------------------------------------------------- init */
@@ -359,8 +378,9 @@ function wire() {
   });
 
   ui.model.addEventListener('input', () => {
-    modelTouched = ui.model.value.trim().length > 0;
-    settings.model = ui.model.value.trim();
+    const val = ui.model.value.trim();
+    const key = settings.mode === 'assistant' ? 'assistantModel' : 'translateModel';
+    settings[key] = val === defaultModel(settings.mode) ? '' : val;
     saveSettings();
   });
 
@@ -373,6 +393,11 @@ function wire() {
     settings.originalVolume = Number(ui.originalVolume.value);
     ui.originalVolumeValue.textContent = settings.originalVolume + '%';
     saveSettings();
+    if (running) {
+      chrome.runtime
+        .sendMessage({ target: 'background', type: 'original-volume', value: settings.originalVolume / 100 })
+        .catch(() => {});
+    }
   });
 
   ui.dubVolume.addEventListener('input', () => {
@@ -387,8 +412,8 @@ function wire() {
   ui.showOverlay.addEventListener('change', () => {
     settings.showOverlay = ui.showOverlay.checked;
     saveSettings();
-    if (!settings.showOverlay && tabId !== null) {
-      chrome.tabs.sendMessage(tabId, { target: 'content', type: 'overlay', visible: false }).catch(() => {});
+    if (running) {
+      chrome.runtime.sendMessage({ target: 'background', type: 'overlay-toggle', visible: settings.showOverlay }).catch(() => {});
     }
   });
 
@@ -416,14 +441,15 @@ async function init() {
 
   const state = await chrome.runtime.sendMessage({ target: 'background', type: 'state' });
   if (state && state.running) {
+    if (state.mode) setMode(state.mode, false);
     renderRunning(true);
-    renderStatus(state.status || 'live');
-    if (state.source || state.target) renderTranscript(state.source || '', state.target || '', state.history);
-    const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
-    if (tabs && tabs.length) tabId = tabs[0].id;
+    renderStatus(state.status || 'live', state.statusDetail, state.error);
+    if (state.source || state.target || (state.history && state.history.length)) {
+      renderTranscript(state.source || '', state.target || '', state.history);
+    }
   } else {
     renderRunning(false);
-    renderStatus('idle');
+    renderStatus(state && state.status === 'error' ? 'error' : 'idle', state && state.statusDetail, state && state.error);
   }
 }
 

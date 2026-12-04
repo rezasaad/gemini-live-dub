@@ -1,20 +1,12 @@
 /*
  * offscreen.js — the live audio engine.
  *
- * Runs in an offscreen document so it can keep a microphone stream and a
- * WebSocket alive while the popup is closed. Responsibilities:
- *
- *   1. capture tab audio (or the microphone) and resample it to 16 kHz PCM16
- *   2. stream it to the Gemini Live API over a WebSocket
- *   3. play the model's audio answer back at 24 kHz
- *   4. relay transcripts to the popup and to the page overlay
- *
- * Wire protocol (Gemini Live API, v1beta):
- *   connect  wss://generativelanguage.googleapis.com/ws/
- *            google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=KEY
- *   setup    { "setup": { "model": "models/<id>", ... } }
- *   audio    { "realtimeInput": { "mediaChunks": [ { "mimeType": "audio/pcm;rate=16000", "data": "<b64>" } ] } }
- *   server   { "setupComplete": {...} } / { "serverContent": { "modelTurn": { "parts": [ { "inlineData": { "data": "<b64>" } } ] } } }
+ * Runs in an offscreen document so it can keep a capture stream and WebSocket
+ * alive while the popup is closed. Responsibilities:
+ *   1. capture tab audio (or microphone) and stream 16 kHz mono PCM16 to Gemini
+ *   2. play back the original tab audio at full quality via a local monitor
+ *   3. decode and play Gemini's 24 kHz signed PCM16 audio seamlessly
+ *   4. relay transcripts, status, and audio levels to background/popup
  */
 
 const WS_BASE =
@@ -23,9 +15,12 @@ const WS_BASE =
 const INPUT_RATE = 16000; // Gemini expects 16 kHz mono PCM16 on the wire
 const OUTPUT_RATE = 24000; // Gemini returns 24 kHz mono PCM16
 const FRAME_SAMPLES = 1600; // 100 ms
+const MAX_WS_BUFFERED = 256 * 1024; // drop audio frames if socket backs up >256 KB
 
 const engine = {
   running: false,
+  status: 'idle',
+  statusDetail: '',
   mode: 'translate',
   config: null,
   ws: null,
@@ -34,6 +29,7 @@ const engine = {
   retries: 0,
   reconnectTimer: null,
   stream: null,
+  monitor: null,
   captureCtx: null,
   worklet: null,
   playCtx: null,
@@ -41,6 +37,7 @@ const engine = {
   sources: [],
   playHead: 0,
   level: 0,
+  lastLevelBroadcast: 0,
   curSource: '',
   curTarget: '',
   history: [],
@@ -53,16 +50,29 @@ const reconnectDelays = [500, 1000, 2000, 4000, 8000, 16000, 30000];
 
 function broadcast(payload) {
   try {
-    chrome.runtime.sendMessage(Object.assign({ target: 'popup', type: 'state' }, payload), () => void chrome.runtime.lastError);
+    chrome.runtime.sendMessage(
+      Object.assign({ target: 'popup', type: 'state' }, payload),
+      () => void chrome.runtime.lastError
+    );
   } catch (_) {
     /* no receiver is fine */
   }
 }
 
-function setStatus(status, detail) {
+function setStatus(status, detail, extra) {
   engine.status = status;
   if (detail !== undefined) engine.statusDetail = detail;
-  broadcast({ status: engine.status, statusDetail: engine.statusDetail || '', error: engine.lastError });
+  broadcast(
+    Object.assign(
+      {
+        running: engine.running,
+        status: engine.status,
+        statusDetail: engine.statusDetail || '',
+        error: engine.lastError,
+      },
+      extra || {}
+    )
+  );
 }
 
 function base64FromBuffer(buffer) {
@@ -95,6 +105,7 @@ function buildSetup() {
       echoTargetLanguage: !!cfg.echoTargetLanguage,
     };
   }
+
   if (cfg.voice && cfg.voice !== 'auto') {
     generationConfig.speechConfig = {
       voiceConfig: { prebuiltVoiceConfig: { voiceName: cfg.voice } },
@@ -106,23 +117,34 @@ function buildSetup() {
     generationConfig: generationConfig,
     inputAudioTranscription: {},
     outputAudioTranscription: {},
-    realtimeInputConfig: { automaticActivityDetection: { disabled: false } },
   };
 
-  if (engine.mode === 'assistant' && cfg.systemInstruction) {
+  if (engine.mode === 'assistant') {
+    setup.realtimeInputConfig = { automaticActivityDetection: { disabled: false } };
+    if (cfg.systemInstruction) {
+      setup.systemInstruction = { parts: [{ text: cfg.systemInstruction }] };
+    }
+  } else if (cfg.systemInstruction && cfg.useTranslationInstruction) {
     setup.systemInstruction = { parts: [{ text: cfg.systemInstruction }] };
   }
+
   return { setup: setup };
 }
 
 function connect() {
+  if (engine.reconnectTimer) {
+    clearTimeout(engine.reconnectTimer);
+    engine.reconnectTimer = null;
+  }
+
   const key = (engine.config && engine.config.apiKey) || '';
   if (!key) {
     fail('Missing Gemini API key.');
+    stopSession();
     return;
   }
 
-  setStatus('connecting');
+  setStatus('connecting', '');
   engine.setupDone = false;
   engine.wsReady = false;
 
@@ -131,16 +153,19 @@ function connect() {
     ws = new WebSocket(`${WS_BASE}?key=${encodeURIComponent(key)}`);
   } catch (err) {
     fail('Could not open the Gemini connection: ' + err.message);
+    stopSession();
     return;
   }
   engine.ws = ws;
 
   ws.onopen = () => {
+    if (engine.ws !== ws) return;
     engine.wsReady = true;
     ws.send(JSON.stringify(buildSetup()));
   };
 
   ws.onmessage = (event) => {
+    if (engine.ws !== ws) return;
     let msg;
     try {
       msg = JSON.parse(event.data);
@@ -155,15 +180,17 @@ function connect() {
   };
 
   ws.onclose = (event) => {
+    if (engine.ws !== ws) return;
     engine.wsReady = false;
     engine.setupDone = false;
     if (!engine.running) return;
     const reason = (event && event.reason) || '';
-    if (reason && reason.indexOf('KEY') === 0) {
+    if (reason && (reason.indexOf('KEY') === 0 || /api key/i.test(reason))) {
       fail('Gemini rejected the API key: ' + reason);
+      stopSession();
       return;
     }
-    scheduleReconnect(reason || 'connection closed');
+    scheduleReconnect(reason || 'Connection closed, reconnecting…');
   };
 }
 
@@ -173,6 +200,7 @@ function scheduleReconnect(reason) {
   engine.retries += 1;
   setStatus('reconnecting', reason);
   engine.reconnectTimer = setTimeout(() => {
+    engine.reconnectTimer = null;
     if (engine.running) connect();
   }, delay);
 }
@@ -186,13 +214,14 @@ function handleServerMessage(msg) {
   if (msg.setupComplete) {
     engine.setupDone = true;
     engine.retries = 0;
-    setStatus('live');
+    engine.lastError = '';
+    setStatus('live', '');
     return;
   }
   if (msg.error) {
     const detail = msg.error.message || JSON.stringify(msg.error);
-    fail('Gemini error: ' + detail);
     stopSession();
+    fail('Gemini error: ' + detail);
     return;
   }
   const sc = msg.serverContent;
@@ -209,11 +238,14 @@ function handleServerMessage(msg) {
     }
   }
 
+  let transcriptChanged = false;
   if (sc.inputTranscription && sc.inputTranscription.text) {
     engine.curSource += sc.inputTranscription.text;
+    transcriptChanged = true;
   }
   if (sc.outputTranscription && sc.outputTranscription.text) {
     engine.curTarget += sc.outputTranscription.text;
+    transcriptChanged = true;
   }
   if (sc.turnComplete) {
     if (engine.curSource || engine.curTarget) {
@@ -222,14 +254,18 @@ function handleServerMessage(msg) {
     }
     engine.curSource = '';
     engine.curTarget = '';
+    transcriptChanged = true;
   }
 
-  broadcast({
-    source: engine.curSource,
-    target: engine.curTarget,
-    history: engine.history,
-    level: engine.level,
-  });
+  if (transcriptChanged) {
+    broadcast({
+      running: engine.running,
+      source: engine.curSource,
+      target: engine.curTarget,
+      history: engine.history,
+      level: engine.level,
+    });
+  }
 }
 
 /* --------------------------------------------------------------- capture */
@@ -245,6 +281,9 @@ async function startCapture(streamId) {
       },
     });
   } else {
+    if (!streamId) {
+      throw new Error('Missing tab capture stream ID.');
+    }
     engine.stream = await navigator.mediaDevices.getUserMedia({
       audio: {
         mandatory: {
@@ -253,6 +292,14 @@ async function startCapture(streamId) {
         },
       },
     });
+
+    // Play original tab audio at full native quality while keeping Gemini's input at 100%.
+    const monitor = new Audio();
+    monitor.srcObject = engine.stream;
+    const origVol = engine.config && typeof engine.config.originalVolume === 'number' ? engine.config.originalVolume : 0.25;
+    monitor.volume = Math.max(0, Math.min(1, origVol));
+    monitor.play().catch(() => {});
+    engine.monitor = monitor;
   }
 
   const ctx = new AudioContext({ sampleRate: INPUT_RATE });
@@ -267,11 +314,18 @@ async function startCapture(streamId) {
     const data = event.data;
     if (!data || !data.pcm) return;
     engine.level = data.rms || 0;
+
+    const now = performance.now();
+    if (now - engine.lastLevelBroadcast >= 120) {
+      engine.lastLevelBroadcast = now;
+      broadcast({ level: engine.level });
+    }
+
     if (!engine.wsReady || !engine.setupDone) return;
     sendAudio(data.pcm);
   };
 
-  // Keep the worklet in the rendering graph without making the capture audible.
+  // Keep the worklet in the rendering graph without outputting the 16 kHz tap.
   const silent = ctx.createGain();
   silent.gain.value = 0;
   source.connect(node);
@@ -284,14 +338,14 @@ async function startCapture(streamId) {
 
 function sendAudio(arrayBuffer) {
   if (!engine.ws || engine.ws.readyState !== WebSocket.OPEN) return;
+  if (engine.ws.bufferedAmount > MAX_WS_BUFFERED) return;
+
   const message = {
     realtimeInput: {
-      mediaChunks: [
-        {
-          mimeType: `audio/pcm;rate=${INPUT_RATE}`,
-          data: base64FromBuffer(arrayBuffer),
-        },
-      ],
+      audio: {
+        mimeType: `audio/pcm;rate=${INPUT_RATE}`,
+        data: base64FromBuffer(arrayBuffer),
+      },
     },
   };
   try {
@@ -307,7 +361,8 @@ function ensurePlayback() {
   if (engine.playCtx) return;
   const ctx = new AudioContext({ sampleRate: OUTPUT_RATE });
   const gain = ctx.createGain();
-  gain.gain.value = engine.config && typeof engine.config.volume === 'number' ? engine.config.volume : 0.9;
+  const vol = engine.config && typeof engine.config.volume === 'number' ? engine.config.volume : 0.9;
+  gain.gain.value = Math.max(0, Math.min(1, vol));
   gain.connect(ctx.destination);
   engine.playCtx = ctx;
   engine.gain = gain;
@@ -319,21 +374,27 @@ function enqueuePlayback(base64) {
     ensurePlayback();
     const ctx = engine.playCtx;
     if (ctx.state === 'suspended') ctx.resume();
+
     const bytes = bytesFromBase64(base64);
     const samples = Math.floor(bytes.length / 2);
     if (!samples) return;
+
     const buffer = ctx.createBuffer(1, samples, OUTPUT_RATE);
     const channel = buffer.getChannelData(0);
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     for (let i = 0; i < samples; i++) {
-      channel[i] = (bytes[2 * i] | (bytes[2 * i + 1] << 8)) / 32768;
+      channel[i] = view.getInt16(i * 2, true) / 32768;
     }
+
     const node = ctx.createBufferSource();
     node.buffer = buffer;
     node.connect(engine.gain);
+
     const now = ctx.currentTime;
-    if (engine.playHead < now + 0.04) engine.playHead = now + 0.04;
+    if (engine.playHead < now + 0.02) engine.playHead = now + 0.02;
     node.start(engine.playHead);
-    engine.playHead += buffer.duration + 0.01;
+    engine.playHead += buffer.duration;
+
     engine.sources.push(node);
     node.onended = () => {
       const idx = engine.sources.indexOf(node);
@@ -360,6 +421,8 @@ function flushPlayback() {
 /* --------------------------------------------------------------- session */
 
 async function startSession(request) {
+  stopSession();
+
   const cfg = request.config || {};
   engine.mode = cfg.mode === 'assistant' ? 'assistant' : 'translate';
   engine.config = cfg;
@@ -370,15 +433,18 @@ async function startSession(request) {
   engine.history = [];
   engine.lastError = '';
 
-  setStatus('starting');
+  setStatus('starting', '');
 
   try {
     ensurePlayback();
-    connect();
     await startCapture(request.streamId);
+    connect();
+    return { ok: true };
   } catch (err) {
-    fail(err && err.message ? err.message : String(err));
+    const msg = err && err.message ? err.message : String(err);
     stopSession();
+    fail(msg);
+    return { ok: false, error: msg };
   }
 }
 
@@ -399,6 +465,15 @@ function stopSession() {
   engine.wsReady = false;
   engine.setupDone = false;
 
+  if (engine.monitor) {
+    try {
+      engine.monitor.pause();
+      engine.monitor.srcObject = null;
+    } catch (_) {
+      /* ignore */
+    }
+    engine.monitor = null;
+  }
   if (engine.worklet) {
     try {
       engine.worklet.port.onmessage = null;
@@ -446,12 +521,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || message.target !== 'offscreen') return undefined;
 
   if (message.type === 'start') {
-    startSession(message).then(() => sendResponse({ ok: true }));
+    startSession(message).then(sendResponse);
     return true;
   }
   if (message.type === 'stop') {
     stopSession();
-    setStatus('idle');
+    engine.lastError = '';
+    setStatus('idle', '');
     sendResponse({ ok: true });
     return true;
   }
@@ -461,7 +537,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
   if (message.type === 'volume') {
-    if (engine.gain) engine.gain.gain.value = message.value;
+    const val = Math.max(0, Math.min(1, Number(message.value)));
+    if (engine.gain) engine.gain.gain.value = val;
+    sendResponse({ ok: true });
+    return true;
+  }
+  if (message.type === 'original-volume') {
+    const val = Math.max(0, Math.min(1, Number(message.value)));
+    if (engine.monitor) engine.monitor.volume = val;
     sendResponse({ ok: true });
     return true;
   }
